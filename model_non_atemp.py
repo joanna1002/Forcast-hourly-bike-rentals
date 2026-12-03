@@ -1,3 +1,6 @@
+import joblib
+import numpy as np
+import pandas as pd
 import os
 import warnings
 from pathlib import Path
@@ -308,7 +311,31 @@ def main():
     selections.to_csv(OUTPUT / "non_atemp_model_selection.csv", index=False)
     final_metrics.to_csv(OUTPUT / "non_atemp_train_test_metrics.csv", index=False)
     predictions.to_csv(OUTPUT / "non_atemp_test_predictions.csv", index=False)
+    # Save selected models and historical average lookup table for the dashboard
+    casual_selected_name = selections.loc[selections["rider"] == "casual", "selected_model"].iloc[0]
+    reg_selected_name = selections.loc[selections["rider"] == "registered", "selected_model"].iloc[0]
 
+    casual_model_final = fit_model(casual_selected_name, train, "casual")
+    reg_model_final = fit_model(reg_selected_name, train, "registered")
+
+    hist_lookup = (
+        train.groupby(["workingday", "hr"])[["casual", "registered"]]
+        .mean()
+        .reset_index()
+        .rename(columns={"casual": "hist_casual", "registered": "hist_registered"})
+    )
+
+    artifacts = {
+        "casual_model": casual_model_final,
+        "casual_model_name": casual_selected_name,
+        "registered_model": reg_model_final,
+        "registered_model_name": reg_selected_name,
+        "hist_lookup": hist_lookup,
+        "features": FEATURES,
+    }
+
+    joblib.dump(artifacts, OUTPUT / "non_atemp_selected_models.joblib")
+    print(f"\nSaved trained models to {OUTPUT / 'non_atemp_selected_models.joblib'}")
     print(f"Training rows: {len(train):,} | Test rows: {len(test):,}")
     print("\nExpanding-window validation summary:")
     print(validation_summary.round(3).to_string(index=False))
