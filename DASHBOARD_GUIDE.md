@@ -76,4 +76,4 @@ For each hour $t$, the recommended number of bikes in service is calculated by r
 * **Hist Avg Forecast**: Baseline historical average rentals for that hour and day type.
 * **Hist Avg Bikes / ML Recommended Bikes**: Hourly fleet size required under the historical baseline vs. the ML forecast.
 * **Available Bikes**: Your configured fleet cap (`F`).
-* **Gap vs Available Bikes**: $F - B_{	ext{ML}, t}$. Positive values indicate surplus bikes; negative values indicate the exact number of additional bikes needed during that hour to prevent shortages.
+* **Gap vs Available Bikes**: Positive values indicate surplus bikes; negative values indicate the exact number of additional bikes needed during that hour to prevent shortages.
