@@ -2,7 +2,7 @@
 
 ## 1. Purpose of the Dashboard
 
-The **Bike Deployment Planner** is an interactive decision-support dashboard designed for bike-sharing fleet operators. Traditional fleet allocation relies heavily on static historical averages, which often fail to account for day-of-week variations, holidays, and real-time weather conditions. This leads to two costly operational failures:
+The **Bike Deployment Planner** is an interactive decision-support dashboard designed for bike-sharing operators. Traditional bike allocation relies heavily on static historical averages, which often fail to account for day-of-week variations, holidays, and real-time weather conditions. This leads to two costly operational failures:
 * **Under-supply during demand surges** (e.g., sunny weekday commutes), resulting in empty docks, lost rides, and dissatisfied customers.
 * **Over-supply during low-demand periods** (e.g., rainy or cold days), resulting in idle inventory and unnecessary rebalancing and maintenance costs.
 
@@ -72,12 +72,18 @@ Rather than predicting total rentals with a single monolithic model, the dashboa
 ### Section 2: Recommended Bikes in Service
 
 For each hour $t$, the recommended number of bikes in service is calculated by rounding up the ratio of forecasted rentals to bike turnover rate ($u$):
-$$B_{	ext{ML}, t} = \left\lceil rac{\hat{y}_{	ext{total}, t}}{u} ightceil, \qquad B_{	ext{hist}, t} = \left\lceil rac{y_{	ext{hist}, t}}{u} ightceil$$
+$$B_{	ext{ML}, t} = \left\lceil rac{\hat{y}_{	ext{total}, t}}{u} 
+ight
+ceil, \qquad B_{	ext{hist}, t} = \left\lceil rac{y_{	ext{hist}, t}}{u} 
+ight
+ceil$$
 
 | Metric | Formula / Calculation | Operational Meaning |
 | :--- | :--- | :--- |
 | **Peak bikes needed (ML)** | $\max_{t \in \{0,\dots,23\}} B_{	ext{ML}, t}$ | The minimum physical fleet size required to fully satisfy demand during the single busiest hour of the day without shortages. |
-| **Additional bikes needed (day)** | $	ext{sign}(\Delta 	ext{BH}) \cdot \left\lceil rac{|\Delta 	ext{BH}|}{u} ightceil$, where $\Delta 	ext{BH} = \sum_{t=0}^{23} B_{	ext{ML}, t} - \sum_{t=0}^{23} B_{	ext{hist}, t}$ | Net additional (or reduced) bike capacity needed across the day compared to a historical-average deployment plan, converted from total bike-hour differences (`delta` displays the raw bike-hour difference). |
+| **Additional bikes needed (day)** | $	ext{sign}(\Delta 	ext{BH}) \cdot \left\lceil rac{|\Delta 	ext{BH}|}{u} 
+ight
+ceil$, where $\Delta 	ext{BH} = \sum_{t=0}^{23} B_{	ext{ML}, t} - \sum_{t=0}^{23} B_{	ext{hist}, t}$ | Net additional (or reduced) bike capacity needed across the day compared to a historical-average deployment plan, converted from total bike-hour differences (`delta` displays the raw bike-hour difference). |
 | **Hours exceeding available bikes** | $\sum_{t=0}^{23} \mathbb{I}(B_{	ext{ML}, t} > F)$ | Number of hours in the day where recommended bikes exceed your `Available bikes (F)` cap, indicating potential stockouts. Displays `0` (`available bikes sufficient`) when fleet capacity covers all hours. |
 
 ### Hourly Plan Table & CSV Columns
