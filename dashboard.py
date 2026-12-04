@@ -1,3 +1,4 @@
+from datetime import date
 from pathlib import Path
 
 import joblib
@@ -7,22 +8,13 @@ import plotly.graph_objects as go
 import streamlit as st
 
 st.set_page_config(
-    page_title="Hourly Bike Rental Forecast & Fleet Plan Dashboard",
+    page_title="Bike deployment planner",
     page_icon="🚲",
     layout="wide",
 )
 
 ROOT = Path(__file__).resolve().parent
 RESULTS_DIR = ROOT / "results"
-
-
-@st.cache_data
-def load_csv_data():
-    preds = pd.read_csv(
-        RESULTS_DIR / "non_atemp_test_predictions.csv", parse_dates=["timestamp"]
-    )
-    metrics = pd.read_csv(RESULTS_DIR / "non_atemp_train_test_metrics.csv")
-    return preds, metrics
 
 
 @st.cache_resource
@@ -33,499 +25,431 @@ def load_model_artifacts():
     return None
 
 
-required_files = ["non_atemp_test_predictions.csv", "non_atemp_train_test_metrics.csv"]
-if not all((RESULTS_DIR / f).is_file() for f in required_files):
+@st.cache_data
+def load_fallback_predictions():
+    pred_path = RESULTS_DIR / "non_atemp_test_predictions.csv"
+    if pred_path.is_file():
+        return pd.read_csv(pred_path, parse_dates=["timestamp"])
+    return None
+
+
+def month_to_season(m: int) -> int:
+    # UCI Bike Sharing mapping: 1:Spring (Mar-May), 2:Summer (Jun-Aug), 3:Fall (Sep-Nov), 4:Winter (Dec-Feb)
+    if m in (3, 4, 5):
+        return 1
+    if m in (6, 7, 8):
+        return 2
+    if m in (9, 10, 11):
+        return 3
+    return 4
+
+
+artifacts = load_model_artifacts()
+fallback_preds = load_fallback_predictions()
+
+if artifacts is None and fallback_preds is None:
     st.error(
-        "Prediction result files not found under `results/`. Please run `python3 model_non_atemp.py` first and ensure the `results/` directory exists."
+        "Neither `results/non_atemp_selected_models.joblib` nor `results/non_atemp_test_predictions.csv` was found. "
+        "Please run `python model_non_atemp.py` first."
     )
     st.stop()
 
-preds, metrics = load_csv_data()
-artifacts = load_model_artifacts()
-
 # ==========================================
-# Operational Inputs Sidebar
+# Left Sidebar: Operating Assumptions & Date/Weather Forecast
 # ==========================================
-st.sidebar.header("🚲 Operational Inputs")
+st.sidebar.header("Operating assumptions")
 
 available_bikes = st.sidebar.number_input(
-    "Available Bikes",
+    "Available bikes",
     min_value=0,
-    max_value=5000,
-    value=250,
-    step=10,
-    help="Total number of bikes currently available for deployment across stations/fleet",
+    max_value=10000,
+    value=1000,
+    step=50,
+    help="Total available bikes for deployment",
 )
 
 rentals_per_bike_hr = st.sidebar.number_input(
-    "Expected Rentals per Bike-Hour",
-    min_value=0.5,
-    max_value=5.0,
+    "Rentals per bike-hour (u)",
+    min_value=0.1,
+    max_value=10.0,
     value=1.5,
     step=0.1,
     format="%.1f",
-    help="Average number of rentals a single bike can serve per hour",
-)
-
-buffer_pct = st.sidebar.slider(
-    "Safety Buffer (%)",
-    min_value=0,
-    max_value=30,
-    value=10,
-    step=5,
-    help="Extra percentage of bikes reserved to absorb peak demand fluctuations",
+    help="Expected rentals served per bike per hour",
 )
 
 st.sidebar.divider()
-st.sidebar.header("📅 Historical Test Filters")
+st.sidebar.header("Enter the date and weather forecast")
 
-min_date = preds["timestamp"].min().date()
-max_date = preds["timestamp"].max().date()
-default_end = min(min_date + pd.Timedelta(days=6), max_date)
-
-date_range = st.sidebar.date_input(
-    "Test Date Range (Post 2012-09-01)",
-    value=(min_date, default_end),
-    min_value=min_date,
-    max_value=max_date,
+selected_date = st.sidebar.date_input(
+    "Date",
+    value=date(2012, 10, 15),
 )
 
-day_filter = st.sidebar.selectbox(
-    "Day Type",
-    options=["All", "Working Day", "Weekend / Holiday"],
+is_holiday = st.sidebar.checkbox("Public holiday", value=False)
+
+# Derive calendar attributes from selected date
+day_name = selected_date.strftime("%A")
+# UCI weekday convention: 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+uci_weekday = (selected_date.weekday() + 1) % 7
+is_weekend = uci_weekday in (0, 6)
+workingday = 0 if (is_weekend or is_holiday) else 1
+day_status_label = "working day" if workingday == 1 else ("public holiday" if is_holiday else "weekend")
+
+st.sidebar.caption(f"**{day_name}** · {day_status_label}")
+
+weather_options = {
+    1: "Clear",
+    2: "Mist / Cloudy",
+    3: "Light Rain / Snow",
+    4: "Heavy Rain / Snow",
+}
+weather_label_to_code = {v: k for k, v in weather_options.items()}
+
+default_condition_label = st.sidebar.selectbox(
+    "Conditions",
+    options=list(weather_options.values()),
+    index=0,
+)
+default_temp_c = st.sidebar.number_input(
+    "Temp °C",
+    min_value=-8.0,
+    max_value=39.0,
+    value=20.0,
+    step=1.0,
+    format="%.0f",
+)
+default_hum_pct = st.sidebar.number_input(
+    "Humidity %",
+    min_value=0,
+    max_value=100,
+    value=60,
+    step=5,
+)
+default_wind_kmh = st.sidebar.number_input(
+    "Wind km/h",
+    min_value=0.0,
+    max_value=67.0,
+    value=12.0,
+    step=1.0,
+    format="%.0f",
 )
 
-# Filter data
-df = preds.copy()
-if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
-    start_d, end_d = date_range
-    df = df[(df["timestamp"].dt.date >= start_d) & (df["timestamp"].dt.date <= end_d)]
-elif isinstance(date_range, (list, tuple)) and len(date_range) == 1:
-    df = df[df["timestamp"].dt.date == date_range[0]]
+adjust_hourly = st.sidebar.checkbox("Adjust weather hour by hour", value=False)
 
-if day_filter == "Working Day":
-    df = df[df["workingday"] == 1]
-elif day_filter == "Weekend / Holiday":
-    df = df[df["workingday"] == 0]
-
-if df.empty:
-    st.warning("No data available for the selected filters. Please adjust the date range or day type.")
-    st.stop()
-
-# ==========================================
-# Fleet Allocation Calculation Logic
-# ==========================================
-buffer_factor = 1.0 + (buffer_pct / 100.0)
-
-df["ml_rec_bikes"] = np.ceil(
-    (df["total_selected"] / rentals_per_bike_hr) * buffer_factor
-).astype(int)
-df["hist_rec_bikes"] = np.ceil(
-    (df["total_historical_average"] / rentals_per_bike_hr) * buffer_factor
-).astype(int)
-
-df["ml_gap_vs_avail"] = available_bikes - df["ml_rec_bikes"]
-df["hist_gap_vs_avail"] = available_bikes - df["hist_rec_bikes"]
-
-# ==========================================
-# Header & Summary KPIs
-# ==========================================
-st.title("🚲 Hourly Bike Rental Forecast & Fleet Plan Dashboard")
-st.caption(
-    "Selected ML Combination: Casual (`log_target_boosting`) + Registered (`squared_error_boosting`) = Total (`total_selected`)"
-)
-
-ml_metric_row = metrics[
-    (metrics["split"] == "test")
-    & (metrics["rider"] == "total")
-    & (metrics["model"] == "selected_combination")
-].iloc[0]
-
-hist_metric_row = metrics[
-    (metrics["split"] == "test")
-    & (metrics["rider"] == "total")
-    & (metrics["model"] == "historical_average")
-].iloc[0]
-
-ml_shortage_hours = int((df["ml_gap_vs_avail"] < 0).sum())
-ml_max_shortage = int(max(0, -df["ml_gap_vs_avail"].min()))
-hist_shortage_hours = int((df["hist_gap_vs_avail"] < 0).sum())
-
-k1, k2, k3, k4 = st.columns(4)
-k1.metric(
-    "ML Avg Recommended Bikes",
-    f"{df['ml_rec_bikes'].mean():.1f} bikes/hr",
-    delta=f"vs Hist Avg: {df['ml_rec_bikes'].mean() - df['hist_rec_bikes'].mean():+.1f} bikes",
-    delta_color="off",
-)
-k2.metric(
-    "Hist Avg Recommended Bikes",
-    f"{df['hist_rec_bikes'].mean():.1f} bikes/hr",
-    delta=f"Shortage hours: {hist_shortage_hours} hrs",
-    delta_color="off",
-)
-k3.metric(
-    "ML Shortage Hours / Max Gap",
-    f"{ml_shortage_hours} hrs / {ml_max_shortage} bikes",
-    delta=f"Available cap: {available_bikes} bikes",
-    delta_color="inverse" if ml_shortage_hours > 0 else "normal",
-)
-k4.metric(
-    "Test Total RMSE (ML vs Hist)",
-    f"{ml_metric_row['RMSE']:.2f} vs {hist_metric_row['RMSE']:.2f}",
-    delta=f"RMSE reduction {ml_metric_row['RMSE_reduction_pct']:.1f}%",
-)
-
-st.divider()
-
-# ==========================================
-# Layer 1: Total Rental Forecast & Recommended Bike Plan Comparison
-# ==========================================
-st.header("1. Core Decision View: Total Rental Forecast & Recommended Fleet Plan")
-
-st.subheader("Chart 1: Hourly Rental Forecast Comparison")
-fig_forecast = go.Figure()
-fig_forecast.add_trace(
-    go.Scatter(
-        x=df["timestamp"],
-        y=df["cnt"],
-        mode="lines",
-        name="Actual (cnt)",
-        line=dict(color="#1f77b4", width=2),
-    )
-)
-fig_forecast.add_trace(
-    go.Scatter(
-        x=df["timestamp"],
-        y=df["total_selected"],
-        mode="lines",
-        name="ML Forecast (total_selected)",
-        line=dict(color="#ff7f0e", width=2),
-    )
-)
-fig_forecast.add_trace(
-    go.Scatter(
-        x=df["timestamp"],
-        y=df["total_historical_average"],
-        mode="lines",
-        name="Historical Average (total_historical_average)",
-        line=dict(color="#7f7f7f", width=2, dash="dash"),
-    )
-)
-fig_forecast.update_layout(
-    xaxis_title="Timestamp",
-    yaxis_title="Hourly Rentals",
-    hovermode="x unified",
-    height=380,
-    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-)
-st.plotly_chart(fig_forecast, use_container_width=True)
-
-st.subheader("Chart 2: Recommended Bike Plan vs. Available Bikes")
-fig_plan = go.Figure()
-fig_plan.add_trace(
-    go.Scatter(
-        x=df["timestamp"],
-        y=df["ml_rec_bikes"],
-        mode="lines+markers",
-        name="ML Recommended Bikes",
-        line=dict(color="#ff7f0e", width=2),
-        marker=dict(size=4),
-    )
-)
-fig_plan.add_trace(
-    go.Scatter(
-        x=df["timestamp"],
-        y=df["hist_rec_bikes"],
-        mode="lines",
-        name="Historical Avg Recommended Bikes",
-        line=dict(color="#7f7f7f", width=2, dash="dash"),
-    )
-)
-fig_plan.add_hline(
-    y=available_bikes,
-    line_dash="dot",
-    line_color="#d62728",
-    line_width=2,
-    annotation_text=f"Available Bikes ({available_bikes})",
-    annotation_position="top left",
-)
-fig_plan.update_layout(
-    xaxis_title="Timestamp",
-    yaxis_title="Recommended Bikes",
-    hovermode="x unified",
-    height=380,
-    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-)
-st.plotly_chart(fig_plan, use_container_width=True)
-
-st.subheader("Hourly Plan Table")
-plan_table = df[
-    [
-        "timestamp",
-        "hr",
-        "workingday",
-        "cnt",
-        "total_selected",
-        "total_historical_average",
-        "ml_rec_bikes",
-        "hist_rec_bikes",
-        "ml_gap_vs_avail",
-        "hist_gap_vs_avail",
-    ]
-].rename(
-    columns={
-        "timestamp": "Timestamp",
-        "hr": "Hour",
-        "workingday": "Working Day",
-        "cnt": "Actual Rentals",
-        "total_selected": "ML Forecast",
-        "total_historical_average": "Hist Avg Forecast",
-        "ml_rec_bikes": "ML Recommended Bikes",
-        "hist_rec_bikes": "Hist Avg Recommended Bikes",
-        "ml_gap_vs_avail": "ML Gap vs. Available",
-        "hist_gap_vs_avail": "Hist Avg Gap vs. Available",
+hourly_weather_df = pd.DataFrame(
+    {
+        "Hour": list(range(24)),
+        "Conditions": [default_condition_label] * 24,
+        "Temp °C": [float(default_temp_c)] * 24,
+        "Humidity %": [int(default_hum_pct)] * 24,
+        "Wind km/h": [float(default_wind_kmh)] * 24,
     }
 )
-st.dataframe(plan_table.round(1), use_container_width=True, height=320)
 
-st.divider()
+if adjust_hourly:
+    st.sidebar.caption("Edit hourly weather overrides (0–23h):")
+    hourly_weather_df = st.sidebar.data_editor(
+        hourly_weather_df,
+        hide_index=True,
+        use_container_width=True,
+        height=300,
+        column_config={
+            "Hour": st.column_config.NumberColumn("Hr", disabled=True, format="%d"),
+            "Conditions": st.column_config.SelectboxColumn(
+                "Cond.", options=list(weather_options.values()), required=True
+            ),
+            "Temp °C": st.column_config.NumberColumn("°C", min_value=-8.0, max_value=39.0, step=1.0),
+            "Humidity %": st.column_config.NumberColumn("Hum%", min_value=0, max_value=100, step=5),
+            "Wind km/h": st.column_config.NumberColumn("Wind", min_value=0.0, max_value=67.0, step=1.0),
+        },
+    )
 
 # ==========================================
-# Layer 2: Rider Segment Breakdown (Casual vs. Registered)
+# Build 24-Hour Feature Matrix & Predict
 # ==========================================
-st.header("2. Demand Breakdown: Casual vs. Registered Forecast Composition")
-st.caption(
-    "Shows how `total_selected` is formed by summing separate predictions from Casual (`log_target_boosting`) and Registered (`squared_error_boosting`)."
-)
+hours = np.arange(24)
+yr_val = 0 if selected_date.year <= 2011 else 1
+mnth_val = selected_date.month
+season_val = month_to_season(mnth_val)
 
-col_left, col_right = st.columns([2, 1])
+if artifacts is not None:
+    weathersit_arr = hourly_weather_df["Conditions"].map(weather_label_to_code).to_numpy()
+    temp_norm_arr = (hourly_weather_df["Temp °C"].to_numpy() - (-8.0)) / (39.0 - (-8.0))
+    hum_norm_arr = hourly_weather_df["Humidity %"].to_numpy() / 100.0
+    wind_norm_arr = hourly_weather_df["Wind km/h"].to_numpy() / 67.0
 
-with col_left:
-    fig_stack = go.Figure()
-    fig_stack.add_trace(
-        go.Bar(
-            x=df["timestamp"],
-            y=df["registered_squared_error_boosting"],
-            name="Registered Forecast (Squared-error Boosting)",
-            marker_color="#2ca02c",
-        )
-    )
-    fig_stack.add_trace(
-        go.Bar(
-            x=df["timestamp"],
-            y=df["casual_log_target_boosting"],
-            name="Casual Forecast (Log-target Boosting)",
-            marker_color="#17becf",
-        )
-    )
-    fig_stack.update_layout(
-        barmode="stack",
-        title="Hourly Total Forecast Composition (Casual + Registered)",
-        xaxis_title="Timestamp",
-        yaxis_title="Predicted Rentals",
-        hovermode="x unified",
-        height=360,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-    )
-    st.plotly_chart(fig_stack, use_container_width=True)
+    X_day = pd.DataFrame(
+        {
+            "yr": yr_val,
+            "temp": temp_norm_arr,
+            "hum": hum_norm_arr,
+            "windspeed": wind_norm_arr,
+            "hr": hours,
+            "weekday": uci_weekday,
+            "workingday": workingday,
+            "holiday": int(is_holiday),
+            "season": season_val,
+            "mnth": mnth_val,
+            "weathersit": weathersit_arr,
+            "hr_day": hours + 24 * workingday,
+        }
+    )[artifacts["features"]]
 
-with col_right:
-    hourly_profile = (
-        df.groupby("hr")[
-            ["casual_log_target_boosting", "registered_squared_error_boosting"]
-        ]
-        .mean()
-        .reset_index()
-    )
-    fig_hr = go.Figure()
-    fig_hr.add_trace(
-        go.Scatter(
-            x=hourly_profile["hr"],
-            y=hourly_profile["registered_squared_error_boosting"],
-            mode="lines+markers",
-            name="Registered Avg",
-            line=dict(color="#2ca02c"),
-        )
-    )
-    fig_hr.add_trace(
-        go.Scatter(
-            x=hourly_profile["hr"],
-            y=hourly_profile["casual_log_target_boosting"],
-            mode="lines+markers",
-            name="Casual Avg",
-            line=dict(color="#17becf"),
-        )
-    )
-    fig_hr.update_layout(
-        title="Average Hourly Profile by Rider Type (0–23h)",
-        xaxis_title="Hour (0-23)",
-        yaxis_title="Avg Predicted Hourly Rentals",
-        height=360,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-    )
-    st.plotly_chart(fig_hr, use_container_width=True)
-
-st.divider()
-
-# ==========================================
-# Layer 3: What-If Weather & Time Scenario Simulator
-# ==========================================
-st.header("3. What-If Scenario Simulator (Custom Weather & Time Inputs)")
-st.caption(
-    "Enter custom time and weather features to compare real-time ML predictions (Casual + Registered) against Historical Average demand and recommended bike allocations."
-)
-
-if artifacts is None:
-    st.info(
-        "`results/non_atemp_selected_models.joblib` was not found. Export the trained models with `joblib.dump()` in `model_non_atemp.py` and run it once to enable live weather simulation."
-    )
-else:
-    c1, c2, c3, c4 = st.columns(4)
-
-    with c1:
-        sim_hr = st.slider("Hour (0–23)", min_value=0, max_value=23, value=17)
-        sim_workingday = st.selectbox(
-            "Working Day",
-            options=[1, 0],
-            format_func=lambda x: "1 - Working Day" if x == 1 else "0 - Weekend / Holiday",
-        )
-        sim_holiday = st.selectbox(
-            "Holiday",
-            options=[0, 1],
-            format_func=lambda x: "0 - No" if x == 0 else "1 - Yes",
-        )
-
-    with c2:
-        sim_weekday = st.selectbox(
-            "Weekday (0 = Sunday)",
-            options=list(range(7)),
-            index=3,
-            format_func=lambda x: [
-                "0 (Sunday)",
-                "1 (Monday)",
-                "2 (Tuesday)",
-                "3 (Wednesday)",
-                "4 (Thursday)",
-                "5 (Friday)",
-                "6 (Saturday)",
-            ][x],
-        )
-        sim_mnth = st.slider("Month (1–12)", min_value=1, max_value=12, value=9)
-        sim_season = st.selectbox(
-            "Season",
-            options=[1, 2, 3, 4],
-            index=2,
-            format_func=lambda x: {
-                1: "1 - Spring",
-                2: "2 - Summer",
-                3: "3 - Fall",
-                4: "4 - Winter",
-            }[x],
-        )
-
-    with c3:
-        sim_weathersit = st.selectbox(
-            "Weather Situation",
-            options=[1, 2, 3, 4],
-            index=0,
-            format_func=lambda x: {
-                1: "1 - Clear / Few Clouds",
-                2: "2 - Mist / Cloudy",
-                3: "3 - Light Rain / Snow",
-                4: "4 - Heavy Rain / Snow",
-            }[x],
-        )
-        sim_yr = st.selectbox(
-            "Year Indicator",
-            options=[1, 0],
-            index=0,
-            format_func=lambda x: "1 (2012 Level)" if x == 1 else "0 (2011 Level)",
-        )
-
-    with c4:
-        # Normalize temperature, humidity, and windspeed to match UCI dataset scale (0 to 1)
-        sim_temp_c = st.slider("Temperature (°C)", min_value=-8.0, max_value=39.0, value=24.0, step=0.5)
-        sim_hum_pct = st.slider("Relative Humidity (%)", min_value=0, max_value=100, value=55, step=5)
-        sim_wind_kmh = st.slider("Wind Speed (km/h)", min_value=0.0, max_value=67.0, value=12.0, step=1.0)
-
-    sim_temp_norm = (sim_temp_c - (-8.0)) / (39.0 - (-8.0))
-    sim_hum_norm = sim_hum_pct / 100.0
-    sim_wind_norm = sim_wind_kmh / 67.0
-    sim_hr_day = sim_hr + 24 * sim_workingday
-
-    input_row = pd.DataFrame(
-        [
-            {
-                "yr": sim_yr,
-                "temp": sim_temp_norm,
-                "hum": sim_hum_norm,
-                "windspeed": sim_wind_norm,
-                "hr": sim_hr,
-                "weekday": sim_weekday,
-                "workingday": sim_workingday,
-                "holiday": sim_holiday,
-                "season": sim_season,
-                "mnth": sim_mnth,
-                "weathersit": sim_weathersit,
-                "hr_day": sim_hr_day,
-            }
-        ]
-    )
-
-    input_X = input_row[artifacts["features"]]
-
-    # Reverse log1p transform if log_target_boosting is used
-    raw_casual_pred = artifacts["casual_model"].predict(input_X)[0]
+    raw_casual = artifacts["casual_model"].predict(X_day)
     if artifacts["casual_model_name"] == "log_target_boosting":
-        pred_casual = float(np.clip(np.expm1(raw_casual_pred), 0, None))
+        pred_casual = np.clip(np.expm1(raw_casual), 0, None)
     else:
-        pred_casual = float(np.clip(raw_casual_pred, 0, None))
+        pred_casual = np.clip(raw_casual, 0, None)
 
-    raw_reg_pred = artifacts["registered_model"].predict(input_X)[0]
+    raw_reg = artifacts["registered_model"].predict(X_day)
     if artifacts["registered_model_name"] == "log_target_boosting":
-        pred_registered = float(np.clip(np.expm1(raw_reg_pred), 0, None))
+        pred_registered = np.clip(np.expm1(raw_reg), 0, None)
     else:
-        pred_registered = float(np.clip(raw_reg_pred, 0, None))
+        pred_registered = np.clip(raw_reg, 0, None)
 
-    pred_total_ml = pred_casual + pred_registered
+    hist_day = (
+        artifacts["hist_lookup"]
+        .loc[artifacts["hist_lookup"]["workingday"] == workingday]
+        .sort_values("hr")
+    )
+    hist_casual = hist_day["hist_casual"].to_numpy()
+    hist_registered = hist_day["hist_registered"].to_numpy()
+else:
+    st.warning(
+        "`results/non_atemp_selected_models.joblib` not found — showing historical average profile from test CSV. "
+        "Run `python model_non_atemp.py` to enable live weather-sensitive predictions."
+    )
+    sub = fallback_preds[fallback_preds["workingday"] == workingday].groupby("hr", as_index=False).mean()
+    pred_casual = sub["casual_log_target_boosting"].to_numpy()
+    pred_registered = sub["registered_squared_error_boosting"].to_numpy()
+    hist_casual = sub["casual_historical_average"].to_numpy()
+    hist_registered = sub["registered_historical_average"].to_numpy()
 
-    # Lookup Historical Average for the matching (workingday, hr)
-    hist_row = artifacts["hist_lookup"][
-        (artifacts["hist_lookup"]["workingday"] == sim_workingday)
-        & (artifacts["hist_lookup"]["hr"] == sim_hr)
-    ].iloc[0]
-    pred_hist_casual = float(hist_row["hist_casual"])
-    pred_hist_reg = float(hist_row["hist_registered"])
-    pred_total_hist = pred_hist_casual + pred_hist_reg
+pred_total = pred_casual + pred_registered
+hist_total = hist_casual + hist_registered
 
-    sim_ml_bikes = int(np.ceil((pred_total_ml / rentals_per_bike_hr) * buffer_factor))
-    sim_hist_bikes = int(np.ceil((pred_total_hist / rentals_per_bike_hr) * buffer_factor))
-    sim_ml_gap = available_bikes - sim_ml_bikes
+# ==========================================
+# Fleet Sizing Calculations
+# ==========================================
+hist_bikes = np.ceil(hist_total / rentals_per_bike_hr).astype(int)
+ml_bikes = np.ceil(pred_total / rentals_per_bike_hr).astype(int)
 
-    st.markdown("#### Simulation Output Comparison")
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric(
-        "ML Total Predicted Rentals",
-        f"{pred_total_ml:.1f} /hr",
-        delta=f"Casual: {pred_casual:.1f} | Reg: {pred_registered:.1f}",
-        delta_color="off",
+# Summary KPIs for Section 1 (Hourly Averages)
+ml_hr_avg = float(pred_total.mean())
+hist_hr_avg = float(hist_total.mean())
+pct_vs_hist = ((ml_hr_avg - hist_hr_avg) / hist_hr_avg * 100.0) if hist_hr_avg > 0 else 0.0
+
+peak_hr_idx = int(np.argmax(pred_total))
+peak_hr_label = f"{peak_hr_idx:02d}:00"
+peak_hr_rentals = float(pred_total[peak_hr_idx])
+
+ml_day_total = float(pred_total.sum())
+casual_share = (pred_casual.sum() / ml_day_total * 100.0) if ml_day_total > 0 else 0.0
+reg_share = 100.0 - casual_share
+
+# Summary KPIs for Section 2
+peak_bikes_needed = int(ml_bikes.max())
+ml_bike_hours = int(ml_bikes.sum())
+hist_bike_hours = int(hist_bikes.sum())
+bike_hours_diff = ml_bike_hours - hist_bike_hours
+# Net additional bikes needed over the day relative to historical baseline:
+# (ML bike-hours - Historical bike-hours) / rentals_per_bike_hr
+additional_bikes_needed = int(
+    np.sign(bike_hours_diff) * np.ceil(abs(bike_hours_diff) / rentals_per_bike_hr)
+)
+hours_limited_by_bikes = int((ml_bikes > available_bikes).sum())
+
+# Comparison insight between ML plan and historical-average plan
+hist_too_few_hrs = int((hist_bikes < ml_bikes).sum())
+hist_too_many_hrs = int((hist_bikes > ml_bikes).sum())
+
+# ==========================================
+# Main View Layout
+# ==========================================
+st.title("Bike deployment planner")
+st.caption(
+    f"Plan a day · **{selected_date.isoformat()}** ({day_name}, {day_status_label}) · "
+    f"Weather: {default_condition_label}, {default_temp_c:.0f}°C, {default_hum_pct}% humidity, {default_wind_kmh:.0f} km/h wind"
+)
+
+# ------------------------------------------
+# Section 1: Forecast hourly rentals
+# ------------------------------------------
+st.subheader("1. Forecast hourly rentals")
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric(
+    "ML forecast, hr (avg)",
+    f"{ml_hr_avg:,.1f}",
+    delta=f"{pct_vs_hist:+.0f}% vs hist.",
+)
+m2.metric(
+    "Historical avg, hr (avg)",
+    f"{hist_hr_avg:,.1f}",
+)
+m3.metric(
+    "Peak hour (ML)",
+    peak_hr_label,
+    delta=f"{peak_hr_rentals:,.0f} rentals",
+    delta_color="off",
+)
+m4.metric(
+    "Casual / registered",
+    f"{casual_share:.0f}% / {reg_share:.0f}%",
+)
+
+rider_view = st.radio(
+    "Forecast breakdown series",
+    options=["Total", "Casual", "Registered"],
+    horizontal=True,
+    label_visibility="collapsed",
+)
+
+if rider_view == "Total":
+    y_ml_series, y_hist_series = pred_total, hist_total
+elif rider_view == "Casual":
+    y_ml_series, y_hist_series = pred_casual, hist_casual
+else:
+    y_ml_series, y_hist_series = pred_registered, hist_registered
+
+fig_rentals = go.Figure()
+fig_rentals.add_trace(
+    go.Scatter(
+        x=hours,
+        y=y_ml_series,
+        mode="lines",
+        name="ML forecast",
+        line=dict(color="#1f77b4", width=2.5),
     )
-    s2.metric(
-        "Historical Avg Predicted Rentals",
-        f"{pred_total_hist:.1f} /hr",
-        delta=f"ML diff: {pred_total_ml - pred_total_hist:+.1f}",
-        delta_color="off",
+)
+fig_rentals.add_trace(
+    go.Scatter(
+        x=hours,
+        y=y_hist_series,
+        mode="lines",
+        name="Historical average",
+        line=dict(color="#d97724", width=2),
     )
-    s3.metric(
-        "ML Recommended Bikes",
-        f"{sim_ml_bikes} bikes",
-        delta=f"Hist Avg rec: {sim_hist_bikes} bikes",
-        delta_color="off",
+)
+fig_rentals.update_layout(
+    xaxis=dict(
+        title=None,
+        tickmode="array",
+        tickvals=[0, 6, 12, 18, 23],
+        ticktext=["0h", "6h", "12h", "18h", "23h"],
+        showgrid=False,
+    ),
+    yaxis=dict(title=None, rangemode="tozero", gridcolor="#eeeeee"),
+    hovermode="x unified",
+    height=280,
+    margin=dict(l=10, r=10, t=30, b=10),
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+)
+st.plotly_chart(fig_rentals, use_container_width=True)
+
+st.divider()
+
+# ------------------------------------------
+# Section 2: Recommended bikes in service
+# ------------------------------------------
+st.subheader("2. Recommended bikes in service")
+
+b1, b2, b3 = st.columns(3)
+b1.metric(
+    "Peak bikes needed (ML)",
+    f"{peak_bikes_needed:,}",
+)
+b2.metric(
+    "Additional bikes needed (day)",
+    f"{additional_bikes_needed:+,}",
+    delta=f"{bike_hours_diff:+,} bike-hrs vs hist.",
+    delta_color="off",
+)
+b3.metric(
+    "Hours exceeding available bikes",
+    f"{hours_limited_by_bikes}",
+    delta="available bikes sufficient" if hours_limited_by_bikes == 0 else f"exceeds {available_bikes:,} available bikes",
+    delta_color="normal" if hours_limited_by_bikes == 0 else "inverse",
+)
+
+fig_bikes = go.Figure()
+fig_bikes.add_trace(
+    go.Scatter(
+        x=hours,
+        y=hist_bikes,
+        mode="lines",
+        name="Historical average",
+        line=dict(color="#d97724", width=2),
     )
-    s4.metric(
-        "Gap vs. Available Bikes",
-        f"{sim_ml_gap:+d} bikes",
-        delta="Sufficient fleet" if sim_ml_gap >= 0 else f"Need {-sim_ml_gap} more bikes",
-        delta_color="normal" if sim_ml_gap >= 0 else "inverse",
+)
+fig_bikes.add_trace(
+    go.Scatter(
+        x=hours,
+        y=ml_bikes,
+        mode="lines",
+        name="ML forecast",
+        line=dict(color="#1f77b4", width=2.5),
     )
+)
+fig_bikes.add_hline(
+    y=available_bikes,
+    line_dash="dash",
+    line_color="#7f7f7f",
+    line_width=1.5,
+    annotation_text=f"Available bikes {available_bikes:,}",
+    annotation_position="top left",
+)
+fig_bikes.update_layout(
+    xaxis=dict(
+        title=None,
+        tickmode="array",
+        tickvals=[0, 6, 12, 18, 23],
+        ticktext=["0h", "6h", "12h", "18h", "23h"],
+        showgrid=False,
+    ),
+    yaxis=dict(title=None, rangemode="tozero", gridcolor="#eeeeee"),
+    hovermode="x unified",
+    height=300,
+    margin=dict(l=10, r=10, t=30, b=10),
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+)
+st.plotly_chart(fig_bikes, use_container_width=True)
+
+st.info(
+    f"Compared with the ML forecast, the historical-average plan has **too few bikes in {hist_too_few_hrs} hours** "
+    f"and **too many in {hist_too_many_hrs} hours**."
+)
+
+# ==========================================
+# Hourly Plan Table & CSV Export
+# ==========================================
+plan_df = pd.DataFrame(
+    {
+        "Date": [selected_date.isoformat()] * 24,
+        "Hour": [f"{h:02d}:00" for h in hours],
+        "Conditions": hourly_weather_df["Conditions"],
+        "Temp (°C)": hourly_weather_df["Temp °C"],
+        "ML Casual": np.round(pred_casual, 1),
+        "ML Registered": np.round(pred_registered, 1),
+        "ML Total Forecast": np.round(pred_total, 1),
+        "Hist Avg Forecast": np.round(hist_total, 1),
+        "Hist Avg Bikes": hist_bikes,
+        "ML Recommended Bikes": ml_bikes,
+        "Available Bikes": available_bikes,
+        "Gap vs Available Bikes": available_bikes - ml_bikes,
+    }
+)
+
+col_tbl, col_dl = st.columns([4, 1])
+with col_dl:
+    csv_bytes = plan_df.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        label="Download plan (CSV)",
+        data=csv_bytes,
+        file_name=f"bike_deployment_plan_{selected_date.isoformat()}.csv",
+        mime="text/csv",
+    )
+
+with st.expander("Hourly plan table", expanded=False):
+    st.dataframe(plan_df, use_container_width=True, hide_index=True)
