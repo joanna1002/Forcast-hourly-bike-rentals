@@ -1,4 +1,4 @@
-# Bike Deployment Planner Dashboard — User & Technical Guide
+# Bike Deployment Planner Dashboard — User Guide
 
 ## 1. Purpose of the Dashboard
 
@@ -45,15 +45,7 @@ Rather than predicting total rentals with a single monolithic model, the dashboa
    * For dates in or after 2012 (including future planning dates beyond the historical 2011–2012 dataset), the year indicator `yr` is anchored at `1` (the 2012 operational baseline).
 2. **Weather Normalization**:
    * User-entered weather inputs are scaled to match the training feature range (`[0, 1]`):
-     * $	ext{temp}_{	ext{norm}} = rac{	ext{Temp (°C)} - (-8.0)}{39.0 - (-8.0)}$
-     * $	ext{hum}_{	ext{norm}} = rac{	ext{Humidity (\%)}}{100.0}$
-     * $	ext{windspeed}_{	ext{norm}} = rac{	ext{Wind (km/h)}}{67.0}$
-3. **Segmented Model Inference (`Casual` + `Registered`)**:
-   * **Casual Riders**: Predicted using a `HistGradientBoostingRegressor` trained on log-transformed counts (`log_target_boosting`) to handle right-skewed leisure spikes, then transformed back via $\hat{y}_{	ext{casual}} = \max(0, \exp(\hat{z}_{	ext{casual}}) - 1)$.
-   * **Registered Riders**: Predicted directly using a `HistGradientBoostingRegressor` trained with squared-error loss (`squared_error_boosting`), capturing regular commuter volume: $\hat{y}_{	ext{registered}} = \max(0, \hat{z}_{	ext{registered}})$.
-   * **Total ML Forecast**: Computed by summing both segments for each hour $t \in \{0, \dots, 23\}$:
-     $$\hat{y}_{	ext{total}, t} = \hat{y}_{	ext{casual}, t} + \hat{y}_{	ext{registered}, t}$$
-4. **Historical Average Benchmark**:
+3. **Historical Average Benchmark**:
    * For comparison, the dashboard looks up the historical mean rentals for the matching `(workingday, hr)` pair from the training set (`hist_lookup`).
 
 ---
@@ -62,29 +54,22 @@ Rather than predicting total rentals with a single monolithic model, the dashboa
 
 ### Section 1: Forecast Hourly Rentals
 
-| Metric | Formula / Calculation | Operational Meaning |
-| :--- | :--- | :--- |
-| **ML forecast, hr (avg)** | $rac{1}{24}\sum_{t=0}^{23} \hat{y}_{	ext{total}, t}$ | Average hourly rental demand predicted by the ML model across the 24-hour day. The delta badge shows the percentage difference relative to the historical hourly average. |
-| **Historical avg, hr (avg)** | $rac{1}{24}\sum_{t=0}^{23} y_{	ext{hist}, t}$ | Average hourly rental demand based solely on historical `(workingday, hr)` averages without weather or calendar adjustments. |
-| **Peak hour (ML)** | $rg\max_{t} \hat{y}_{	ext{total}, t}$ | The specific hour of the day with the highest predicted demand, along with its forecasted rental count. |
-| **Casual / registered** | $rac{\sum \hat{y}_{	ext{casual}, t}}{\sum \hat{y}_{	ext{total}, t}} 	ext{ vs. } rac{\sum \hat{y}_{	ext{registered}, t}}{\sum \hat{y}_{	ext{total}, t}}$ | The projected share of daily rentals split between casual users (tourists/leisure riders) and registered members (daily commuters). |
+| Metric | Operational Meaning |
+| :---| :--- |
+| **ML forecast, hr (avg)** | Average hourly rental demand predicted by the ML model across the 24-hour day. The delta badge shows the percentage difference relative to the historical hourly average. |
+| **Historical avg, hr (avg)** | Average hourly rental demand based solely on historical `(workingday, hr)` averages without weather or calendar adjustments. |
+| **Peak hour (ML)**  | The specific hour of the day with the highest predicted demand, along with its forecasted rental count. |
+| **Casual / registered**  | The projected share of daily rentals split between casual users (tourists/leisure riders) and registered members (daily commuters). |
 
 ### Section 2: Recommended Bikes in Service
 
-For each hour $t$, the recommended number of bikes in service is calculated by rounding up the ratio of forecasted rentals to bike turnover rate ($u$):
-$$B_{	ext{ML}, t} = \left\lceil rac{\hat{y}_{	ext{total}, t}}{u} 
-ight
-ceil, \qquad B_{	ext{hist}, t} = \left\lceil rac{y_{	ext{hist}, t}}{u} 
-ight
-ceil$$
+For each hour $t$, the recommended number of bikes in service is calculated by rounding up the ratio of forecasted rentals to bike turnover rate ($u$)
 
-| Metric | Formula / Calculation | Operational Meaning |
-| :--- | :--- | :--- |
-| **Peak bikes needed (ML)** | $\max_{t \in \{0,\dots,23\}} B_{	ext{ML}, t}$ | The minimum physical fleet size required to fully satisfy demand during the single busiest hour of the day without shortages. |
-| **Additional bikes needed (day)** | $	ext{sign}(\Delta 	ext{BH}) \cdot \left\lceil rac{|\Delta 	ext{BH}|}{u} 
-ight
-ceil$, where $\Delta 	ext{BH} = \sum_{t=0}^{23} B_{	ext{ML}, t} - \sum_{t=0}^{23} B_{	ext{hist}, t}$ | Net additional (or reduced) bike capacity needed across the day compared to a historical-average deployment plan, converted from total bike-hour differences (`delta` displays the raw bike-hour difference). |
-| **Hours exceeding available bikes** | $\sum_{t=0}^{23} \mathbb{I}(B_{	ext{ML}, t} > F)$ | Number of hours in the day where recommended bikes exceed your `Available bikes (F)` cap, indicating potential stockouts. Displays `0` (`available bikes sufficient`) when fleet capacity covers all hours. |
+| Metric | Operational Meaning |
+| :--- | :--- |
+| **Peak bikes needed (ML)** | The minimum physical fleet size required to fully satisfy demand during the single busiest hour of the day without shortages. |
+| **Additional bikes needed (day)** | Net additional (or reduced) bike capacity needed across the day compared to a historical-average deployment plan, converted from total bike-hour differences (`delta` displays the raw bike-hour difference). |
+| **Hours exceeding available bikes** | Number of hours in the day where recommended bikes exceed your `Available bikes (F)` cap, indicating potential stockouts. Displays `0` (`available bikes sufficient`) when fleet capacity covers all hours. |
 
 ### Hourly Plan Table & CSV Columns
 * **ML Casual / ML Registered / ML Total Forecast**: Hourly predicted rental counts by segment and in total.
