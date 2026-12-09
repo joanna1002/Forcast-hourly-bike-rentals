@@ -555,8 +555,33 @@ else:
     ml_buf = results.set_index("Plan").loc["Weather-aware forecast + extra bikes"]
     hist_buf = results.set_index("Plan").loc["Past average + extra bikes"]
 
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stElementContainer"]:has(> div[data-testid="stMarkdown"] style) {
+            display: none;
+        }
+        .st-key-best-plan-metric [data-testid="stMetricValue"],
+        .st-key-best-plan-metric [data-testid="stMetricValue"] [data-testid="stMarkdownContainer"],
+        .st-key-best-plan-metric [data-testid="stMetricValue"] [data-testid="stMarkdownContainer"] p,
+        .st-key-best-plan-metric [data-testid="stMetricLabel"] [data-testid="stMarkdownContainer"],
+        .st-key-best-plan-metric [data-testid="stMetricLabel"] [data-testid="stMarkdownContainer"] p {
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: unset !important;
+        }
+        .st-key-best-plan-metric [data-testid="stMetricValue"] {
+            font-size: 1.5rem;
+            line-height: 1.25;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     k1, k2, k3 = st.columns(3)
-    k1.metric("Best plan at your settings", best)
+    with k1:
+        with st.container(key="best-plan-metric"):
+            st.metric("Best plan at your settings", best)
     k2.metric(
         "Hours with enough bikes (recommended plan)",
         f"{ml_buf['Hours with enough bikes %']:.0f}%",
